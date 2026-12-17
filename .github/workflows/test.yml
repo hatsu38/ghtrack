@@ -30,6 +30,8 @@ jobs:
 
       - run: pnpm typecheck
 
+      - run: pnpm test
+
       - name: Verify dist/ is up to date
         run: |
           pnpm build
@@ -46,7 +48,10 @@ jobs:
     permissions:
       contents: write
       actions: read
+      pull-requests: write # PR の Artifacts タブへレポートを公開する
     steps:
       - uses: actions/checkout@v7
       - name: Run ghtrack against this run
         uses: ./
+        with:
+          pr-artifact: true

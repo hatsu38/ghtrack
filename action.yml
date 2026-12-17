@@ -25,6 +25,28 @@ inputs:
       `.yml` / `.yaml` extension) is used. Set this when you need to separate
       tracks that share a workflow file (e.g., matrix shards or environments).
     required: false
+  pr-artifact:
+    description: >-
+      On pull_request runs, publish an HTML report that compares this run's
+      durations with the baseline branch to the pull request's Artifacts tab
+      (GitHub pull request artifacts, public preview). Requires
+      `pull-requests: write`. Publishing errors only emit a warning.
+    required: false
+    default: "false"
+  pr-artifact-baseline-branch:
+    description: >-
+      Branch whose recent successful runs are used as the baseline in the PR
+      report. Defaults to the repository's default branch.
+    required: false
+  pr-artifact-language:
+    description: Language of the PR report, `en` or `ja`.
+    required: false
+    default: en
+  dashboard-url:
+    description: >-
+      URL of the ghtrack dashboard linked from the PR report. When omitted,
+      the GitHub Pages URL is looked up (and the link is hidden if that fails).
+    required: false
 
 runs:
   using: node24
