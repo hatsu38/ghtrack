@@ -50,6 +50,10 @@ jobs:
 | `github-token` | `${{ github.token }}` | workflow run / job データ取得 + gh-pages への push に使う。`contents: write` 権限が必要 |
 | `gh-pages-branch` | `gh-pages` | 蓄積先のブランチ名 |
 | `track-name` | workflow ファイル basename (例: `test.yml` → `test`) | `data/` 配下のディレクトリ名。`[a-zA-Z0-9._-]+` のみ許容。1 つの workflow を複数 track に分けたいとき(matrix shard / 環境別 etc.)に上書きする |
+| `pr-artifact` | `false` | `pull_request` の run で、所要時間の HTML レポートを PR の **Artifacts** タブに公開する。`pull-requests: write` が必要。[PR レポート](#pr-レポートpull-request-artifacts) を参照 |
+| `pr-artifact-baseline-branch` | リポジトリの default branch | PR レポートの基準にするブランチ(直近の成功 run を使う) |
+| `pr-artifact-language` | `en` | PR レポートの言語(`en` / `ja`) |
+| `dashboard-url` | GitHub Pages の URL(API で取得) | PR レポートに出すダッシュボードへのリンク。取得できなければリンクを出さない |
 
 ## gh-pages ブランチの構成
 
@@ -201,10 +205,42 @@ npx http-server -p 8000
 - ダッシュボード: https://hatsu38.github.io/ghtrack/
 - マニフェスト: https://hatsu38.github.io/ghtrack/data/manifest.json
 
+## PR レポート(pull request artifacts)
+
+`pr-artifact: true` にすると、`pull_request` の run ごとに PR の **Artifacts** タブへレポートを公開します([pull request artifacts](https://blog.github.com/changelog/2026-12-15-pull-request-artifacts-public-preview/)、public preview)。基準ブランチで直近に成功した最大 20 run の中央値と、この run を比べます。
+
+- 判定の見出しと、**所要時間**(最初の job 開始 → 最後の job 終了)・**総実行時間**(全 job の合計)の差
+- 基準ブランチの直近 run の中で、この run がどこに位置するか
+- Job ごとの比較。Job を開くと step ごとに比べられる
+- この PR の run ごとの所要時間。push のたびにどう変わったかがわかる
+
+```yaml
+  track:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: write   # PR レポートの公開に必要
+    steps:
+      - uses: hatsu38/ghtrack@main
+        with:
+          pr-artifact: true
+          pr-artifact-language: ja
+```
+
+- レポートは自己完結した HTML 1 枚で、スクリプトも外部フォント・画像・CDN も使わない。グラフは静的 SVG で、閲覧者のライト / ダークテーマに合わせて表示される
+- artifact は track ごとに 1 つ(`ghtrack-<track-name>`)。PR の head commit に紐づき、push のたびに置き換わる
+- 差が 3 秒未満または 5% 未満なら「変化なし」。失敗やキャンセルを含む run は基準から外す
+- ghtrack 自身を動かしている job は実行中なので表示しない
+- 公開は付加機能として扱う。API が使えない・権限が足りない場合は warning を出すだけで job は成功する
+- public preview の間は、閲覧者が GitHub の Feature preview で "Pull Request Artifacts" を有効にするとタブが表示される
+
 ## 必要な permissions と注意事項
 
 - `contents: write` を **track ジョブの `permissions:`** に必ず付与。Repository Settings → Actions → Workflow permissions が "Read and write" でも、workflow 側で明示しておくのが推奨(Settings 変更で挙動が変わるリスクを避ける)
 - `actions: read` も track ジョブで必要(workflow run の API 取得のため)
+- `pull-requests: write` は `pr-artifact: true` のときだけ必要(PR レポートの公開のため)
 - **fork PR からの実行**: `GITHUB_TOKEN` は base repo に write できないため、Action は `core.notice` のみ出して early return する(entry 収集も push もしない)
 - **同時 push の競合**: per-run file は一意なパスに新規作成するだけなので互いに衝突しない。read-modify-write が残るのは workflow ごとの `index.json` のみで、こちらは小さいため指数バックオフ + jitter で最大 10 回まで retry すれば実用上十分
 

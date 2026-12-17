@@ -50,6 +50,10 @@ All optional. The intent is that defaults are enough to start accumulating data 
 | `github-token` | `${{ github.token }}` | used to fetch workflow run / job data and to push to gh-pages. Requires `contents: write` |
 | `gh-pages-branch` | `gh-pages` | branch where the data is accumulated |
 | `track-name` | workflow file basename (e.g. `test.yml` → `test`) | directory name under `data/`. Must match `[a-zA-Z0-9._-]+`. Override this to split one workflow into multiple tracks (matrix shards, environments, etc.) |
+| `pr-artifact` | `false` | on `pull_request` runs, publish an HTML duration report to the PR's **Artifacts** tab. Requires `pull-requests: write`. See [PR report](#pr-report-pull-request-artifacts) |
+| `pr-artifact-baseline-branch` | repository default branch | branch whose recent successful runs are the baseline of the PR report |
+| `pr-artifact-language` | `en` | language of the PR report (`en` / `ja`) |
+| `dashboard-url` | GitHub Pages URL (looked up via API) | dashboard link shown in the PR report. The link is hidden when it cannot be determined |
 
 ## File layout on the `gh-pages` branch
 
@@ -203,10 +207,42 @@ Open `http://localhost:<port>/` in the browser to see the same charts as product
 - Dashboard: https://hatsu38.github.io/ghtrack/
 - Manifest: https://hatsu38.github.io/ghtrack/data/manifest.json
 
+## PR report (pull request artifacts)
+
+With `pr-artifact: true`, every `pull_request` run also publishes a report to the PR's **Artifacts** tab ([pull request artifacts](https://blog.github.com/changelog/2026-12-15-pull-request-artifacts-public-preview/), public preview). The report compares this run with the median of up to 20 recent successful runs of the baseline branch:
+
+- Headline verdict and the change in **Duration** (first job start → last job end) and **Total job time** (sum of all jobs)
+- Where this run lands among recent baseline runs
+- Per-job comparison; open a job to compare its steps
+- Duration of every run on this PR, so you can see how each push moved it
+
+```yaml
+  track:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: write   # required to publish the PR report
+    steps:
+      - uses: hatsu38/ghtrack@main
+        with:
+          pr-artifact: true
+          # pr-artifact-language: ja
+```
+
+- The report is one self-contained HTML file: no scripts, no external fonts, images or CDNs. Charts are static SVG and follow the viewer's light / dark theme
+- One artifact per track (`ghtrack-<track-name>`), attached to the PR's head commit and replaced on every push
+- Differences under 3 seconds or 5% count as "Same". Runs with failed or cancelled jobs are left out of the baseline
+- The job running ghtrack itself is still in progress and is not shown
+- Publishing is best-effort: if the API is unavailable or the permission is missing, the Action logs a warning and the job still succeeds
+- To see the tab, reviewers need to enable "Pull Request Artifacts" in GitHub's Feature preview while the feature is in public preview
+
 ## Required permissions and notes
 
 - Always grant `contents: write` to the **`permissions:`** of the track job. Even when Repository Settings → Actions → Workflow permissions is set to "Read and write", declaring it explicitly in the workflow is recommended (so a Settings change does not silently break the action)
 - `actions: read` is also required on the track job (to call workflow run APIs)
+- `pull-requests: write` is required only when `pr-artifact: true` (to publish the PR report)
 - **Runs from fork PRs**: `GITHUB_TOKEN` cannot write to the base repo, so the Action exits early with a `core.notice` and does not collect or push anything
 - **Concurrent push contention**: per-run files are append-only at unique paths, so they never conflict with each other. Only the per-workflow `index.json` is read-modify-write, and that small file is retried with exponential backoff + jitter (up to 10 attempts) when contended
 
