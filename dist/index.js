@@ -31948,7 +31948,7 @@ function isDebug() {
  * @param message debug message
  */
 function core_debug(message) {
-    issueCommand('debug', {}, message);
+    command_issueCommand('debug', {}, message);
 }
 /**
  * Adds an error issue
@@ -36530,12 +36530,6 @@ function formatDurationSec(durationSec) {
     return durationSec === null ? "-" : `${durationSec.toFixed(2)}s`;
 }
 
-// EXTERNAL MODULE: external "node:crypto"
-var external_node_crypto_ = __nccwpck_require__(7598);
-;// CONCATENATED MODULE: external "node:fs/promises"
-const promises_namespaceObject = require("node:fs/promises");
-;// CONCATENATED MODULE: external "node:path"
-const external_node_path_namespaceObject = require("node:path");
 ;// CONCATENATED MODULE: ./src/manifest.ts
 
 
@@ -36755,6 +36749,1020 @@ function buildInitialWorkflowIndex(trackName, run, now) {
     return upsertRun(emptyWorkflowIndex(trackName), run, now);
 }
 
+;// CONCATENATED MODULE: ./src/pr-report/stats.ts
+// この幅に収まる差は「変化なし」とみなす。runner の揺らぎで色が付かないようにするため。
+const SAME_THRESHOLD_SEC = 3;
+const SAME_THRESHOLD_PERCENT = 5;
+const UNHEALTHY_CONCLUSIONS = new Set([
+    "failure",
+    "cancelled",
+    "timed_out",
+    "action_required",
+    "startup_failure",
+]);
+function median(values) {
+    const nums = values
+        .filter((v) => typeof v === "number" && Number.isFinite(v))
+        .sort((a, b) => a - b);
+    if (nums.length === 0)
+        return null;
+    const mid = Math.floor(nums.length / 2);
+    return nums.length % 2 === 0 ? (nums[mid - 1] + nums[mid]) / 2 : nums[mid];
+}
+function compare(current, baselineValues, { present = true } = {}) {
+    const baselineMedian = median(baselineValues);
+    const baselineCount = baselineValues.filter((v) => typeof v === "number" && Number.isFinite(v)).length;
+    const value = typeof current === "number" && Number.isFinite(current) ? current : null;
+    const base = { current: value, baselineMedian, baselineCount };
+    if (!present)
+        return { ...base, delta: null, verdict: "missing" };
+    if (value === null)
+        return { ...base, delta: null, verdict: "pending" };
+    if (baselineMedian === null)
+        return { ...base, delta: null, verdict: "new" };
+    const absolute = value - baselineMedian;
+    const percent = baselineMedian === 0 ? null : (absolute / baselineMedian) * 100;
+    return { ...base, delta: { absolute, percent }, verdict: verdictOf(absolute, percent) };
+}
+function verdictOf(absolute, percent) {
+    const smallAbsolute = Math.abs(absolute) < SAME_THRESHOLD_SEC;
+    const smallPercent = percent !== null && Math.abs(percent) < SAME_THRESHOLD_PERCENT;
+    if (smallAbsolute || smallPercent)
+        return "same";
+    return absolute > 0 ? "slower" : "faster";
+}
+// 失敗やキャンセルを含む run は所要時間が極端に振れるので基準から外す。
+function isHealthyRun(entry) {
+    if (typeof entry.total_duration_sec !== "number")
+        return false;
+    return entry.jobs.every((job) => !UNHEALTHY_CONCLUSIONS.has(job.conclusion ?? ""));
+}
+function runnerTimeSec(entry) {
+    const durations = entry.jobs
+        .map((job) => job.duration_sec)
+        .filter((v) => typeof v === "number");
+    return durations.length === 0 ? null : durations.reduce((sum, v) => sum + v, 0);
+}
+function buildReportModel({ current, baseline, prRuns, meta }) {
+    const healthy = [...baseline].filter(isHealthyRun).sort((a, b) => a.date - b.date);
+    return {
+        meta,
+        total: compare(current.total_duration_sec, healthy.map((e) => e.total_duration_sec)),
+        runnerTime: compare(runnerTimeSec(current), healthy.map(runnerTimeSec)),
+        baselineTotals: healthy.map((e) => e.total_duration_sec),
+        jobs: buildJobRows(current, healthy),
+        history: buildHistory(current, prRuns),
+    };
+}
+function buildJobRows(current, healthy) {
+    // 未完了の job (ghtrack 自身を動かしている job など) は比べようがないので出さない。
+    const currentRows = current.jobs
+        .filter((job) => job.duration_sec !== null)
+        .map((job) => jobRow(job, healthy));
+    const currentNames = new Set(current.jobs.map((job) => job.name));
+    // 最新の基準 run にあってこの run に無い job は「消えた job」として末尾に出す。
+    const latest = healthy[healthy.length - 1];
+    const missingRows = (latest?.jobs ?? [])
+        .filter((job) => !currentNames.has(job.name))
+        .map((job) => ({
+        name: job.name,
+        conclusion: null,
+        steps: [],
+        ...compare(null, baselineJobs(healthy, job.name).map((j) => j.duration_sec), { present: false }),
+    }));
+    return [...currentRows, ...missingRows];
+}
+function jobRow(job, healthy) {
+    const baseJobs = baselineJobs(healthy, job.name);
+    const steps = job.steps.map((step) => ({
+        name: step.name,
+        ...compare(step.duration_sec, baseJobs.map((j) => j.steps.find((s) => s.name === step.name)?.duration_sec)),
+    }));
+    return {
+        name: job.name,
+        conclusion: job.conclusion,
+        steps,
+        ...compare(job.duration_sec, baseJobs.map((j) => j.duration_sec)),
+    };
+}
+function baselineJobs(healthy, name) {
+    return healthy.flatMap((entry) => entry.jobs.filter((job) => job.name === name));
+}
+function buildHistory(current, prRuns) {
+    const isCurrent = (e) => e.run_id === current.run_id && e.run_attempt === current.run_attempt;
+    const others = prRuns.filter((e) => !isCurrent(e));
+    return [...others, current]
+        .sort((a, b) => a.date - b.date)
+        .map((e) => ({
+        runId: e.run_id,
+        runAttempt: e.run_attempt,
+        date: e.date,
+        totalSec: e.total_duration_sec,
+        isCurrent: isCurrent(e),
+    }));
+}
+
+;// CONCATENATED MODULE: ./src/pr-report/history.ts
+// gh-pages に溜めた per-run ファイルから、基準ブランチの run とこの PR の run を集める。
+
+
+
+
+// 1 日数百 run の repo でも API 呼び出しが膨らみすぎないよう、読むファイル数に上限を設ける。
+const MAX_FILES_TO_SCAN = 200;
+const FETCH_CONCURRENCY = 10;
+const PR_EVENTS = new Set(["pull_request", "pull_request_target"]);
+async function loadHistory(args) {
+    const indexText = await readText(args, workflowIndexPath(args.trackName));
+    if (indexText === null)
+        return { baseline: [], prRuns: [] };
+    const candidates = parseWorkflowIndex(indexText)
+        .runs.filter((r) => !(r.run_id === args.current.run_id && r.run_attempt === args.current.run_attempt))
+        .sort((a, b) => b.run_id - a.run_id || b.run_attempt - a.run_attempt)
+        .slice(0, MAX_FILES_TO_SCAN);
+    const baseline = [];
+    const prRuns = [];
+    for (let i = 0; i < candidates.length; i += FETCH_CONCURRENCY) {
+        if (baseline.length >= args.baselineLimit)
+            break;
+        const batch = candidates.slice(i, i + FETCH_CONCURRENCY);
+        const entries = await Promise.all(batch.map((r) => readEntry(args, `${workflowDir(args.trackName)}/${r.date}/${r.run_id}-${r.run_attempt}.json`)));
+        for (const entry of entries) {
+            if (entry === null)
+                continue;
+            if (isBaselineRun(entry, args.baselineBranch) && baseline.length < args.baselineLimit) {
+                baseline.push(entry);
+            }
+            else if (args.prBranch !== null && isPrRun(entry, args.prBranch)) {
+                prRuns.push(entry);
+            }
+        }
+    }
+    info(`PR report: ${baseline.length} baseline run(s), ${prRuns.length} earlier PR run(s).`);
+    return { baseline, prRuns };
+}
+function isBaselineRun(entry, baselineBranch) {
+    return entry.branch === baselineBranch && !PR_EVENTS.has(entry.event) && isHealthyRun(entry);
+}
+function isPrRun(entry, prBranch) {
+    return entry.branch === prBranch && PR_EVENTS.has(entry.event);
+}
+async function readEntry(args, path) {
+    try {
+        const text = await readText(args, path);
+        if (text === null)
+            return null;
+        const parsed = JSON.parse(text);
+        return isEntry(parsed) ? parsed : null;
+    }
+    catch (err) {
+        core_debug(`PR report: skipped ${path}: ${err instanceof Error ? err.message : String(err)}`);
+        return null;
+    }
+}
+async function readText(args, path) {
+    try {
+        const res = await args.octokit.rest.repos.getContent({
+            owner: args.owner,
+            repo: args.repo,
+            path,
+            ref: args.ghPagesBranch,
+        });
+        if (Array.isArray(res.data) || res.data.type !== "file" || typeof res.data.content !== "string") {
+            return null;
+        }
+        return Buffer.from(res.data.content, "base64").toString("utf-8");
+    }
+    catch (err) {
+        if (err && typeof err === "object" && "status" in err && err.status === 404)
+            return null;
+        throw err;
+    }
+}
+function isEntry(value) {
+    if (!value || typeof value !== "object")
+        return false;
+    const v = value;
+    return (typeof v.run_id === "number" &&
+        typeof v.run_attempt === "number" &&
+        typeof v.date === "number" &&
+        typeof v.event === "string" &&
+        Array.isArray(v.jobs));
+}
+
+;// CONCATENATED MODULE: ./src/pr-report/format.ts
+const MINUS = "−";
+function escapeHtml(value) {
+    return String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+function formatDuration(sec) {
+    if (sec === null || !Number.isFinite(sec))
+        return "—";
+    const abs = Math.abs(sec);
+    if (abs < 10)
+        return `${abs.toFixed(1)}s`;
+    const rounded = Math.round(abs);
+    if (rounded < 60)
+        return `${rounded}s`;
+    const h = Math.floor(rounded / 3600);
+    const m = Math.floor((rounded % 3600) / 60);
+    const s = rounded % 60;
+    if (h > 0)
+        return `${h}h ${pad2(m)}m`;
+    return `${m}m ${pad2(s)}s`;
+}
+// 目盛り用。切りの良い値なので端数の 0 を省く(8m 00s → 8m)。
+function formatAxisDuration(sec) {
+    if (sec === 0)
+        return "0";
+    if (sec >= 3600 && sec % 3600 === 0)
+        return `${sec / 3600}h`;
+    if (sec >= 60 && sec % 60 === 0)
+        return `${sec / 60}m`;
+    return formatDuration(sec);
+}
+function formatSignedDuration(sec) {
+    if (Math.abs(sec) < 0.05)
+        return "±0s";
+    const sign = sec > 0 ? "+" : sec < 0 ? MINUS : "±";
+    return `${sign}${formatDuration(Math.abs(sec))}`;
+}
+function formatPercent(percent) {
+    if (percent === null || !Number.isFinite(percent))
+        return "";
+    const rounded = Math.round(percent);
+    if (rounded === 0)
+        return "±0%";
+    return `${rounded > 0 ? "+" : MINUS}${Math.abs(rounded)}%`;
+}
+function formatDelta(delta) {
+    if (delta === null)
+        return "—";
+    const percent = formatPercent(delta.percent);
+    return percent === ""
+        ? formatSignedDuration(delta.absolute)
+        : `${formatSignedDuration(delta.absolute)} (${percent})`;
+}
+// JS を使わない静的 HTML なので閲覧者のタイムゾーンには合わせられない。
+// 言語ごとに固定のタイムゾーンで出し、ラベルで明示する。
+const TIME_ZONES = {
+    en: { zone: "UTC", label: "UTC", locale: "en-US" },
+    ja: { zone: "Asia/Tokyo", label: "JST", locale: "ja-JP" },
+};
+function formatDateTime(millis, language) {
+    const tz = TIME_ZONES[language];
+    const text = new Intl.DateTimeFormat(tz.locale, {
+        timeZone: tz.zone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+    }).format(new Date(millis));
+    return `${text} ${tz.label}`;
+}
+function formatShortDateTime(millis, language) {
+    const tz = TIME_ZONES[language];
+    return new Intl.DateTimeFormat(tz.locale, {
+        timeZone: tz.zone,
+        month: "numeric",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+    }).format(new Date(millis));
+}
+function pad2(n) {
+    return String(n).padStart(2, "0");
+}
+
+;// CONCATENATED MODULE: ./src/pr-report/charts.ts
+// 静的 SVG のグラフ。JS や外部ライブラリを使わず、色は CSS 変数(class 経由)に任せる。
+
+const NICE_STEPS_SEC = [
+    1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600,
+];
+const MAX_HISTORY_BARS = 20;
+function niceScale(values, { zero = false } = {}) {
+    const lo = zero ? 0 : Math.min(...values);
+    const hi = Math.max(...values);
+    const span = Math.max(hi - lo, 1);
+    const step = NICE_STEPS_SEC.find((s) => span / s <= 5) ?? NICE_STEPS_SEC[NICE_STEPS_SEC.length - 1];
+    const min = Math.floor(lo / step) * step;
+    const max = Math.max(Math.ceil(hi / step) * step, min + step);
+    const ticks = [];
+    for (let t = min; t <= max + 1e-9; t += step)
+        ticks.push(t);
+    return { min, max, ticks };
+}
+function project(value, scale, from, to) {
+    return from + ((value - scale.min) / (scale.max - scale.min)) * (to - from);
+}
+function distributionChart({ baseline, median, current, labels }) {
+    const width = 640;
+    const left = 24;
+    const right = width - 24;
+    const scale = niceScale([...baseline, current]);
+    const x = (v) => project(v, scale, left, right).toFixed(1);
+    const dots = baseline
+        .map((v, i) => `<circle class="c-dot" cx="${x(v)}" cy="${62 + ((i % 3) - 1) * 9}" r="5"/>`)
+        .join("");
+    const ticks = scale.ticks
+        .map((t) => `<line class="c-grid" x1="${x(t)}" x2="${x(t)}" y1="30" y2="96"/>` +
+        `<text class="c-axis" x="${x(t)}" y="114" text-anchor="middle">${escapeHtml(formatAxisDuration(t))}</text>`)
+        .join("");
+    const cx = Number(x(current));
+    const anchor = cx < 90 ? "start" : cx > width - 90 ? "end" : "middle";
+    const mx = Number(x(median));
+    const manchor = mx < 90 ? "start" : mx > width - 90 ? "end" : "middle";
+    return `<svg class="chart" viewBox="0 0 ${width} 120" role="img" aria-label="${escapeHtml(labels.thisPr)}: ${escapeHtml(formatDuration(current))}">
+  ${ticks}
+  <line class="c-axisline" x1="${left}" x2="${right}" y1="96" y2="96"/>
+  ${dots}
+  <line class="c-median" x1="${mx}" x2="${mx}" y1="38" y2="96"/>
+  <text class="c-median-label" x="${mx}" y="34" text-anchor="${manchor}">${escapeHtml(labels.median)} ${escapeHtml(formatDuration(median))}</text>
+  <line class="c-current" x1="${cx}" x2="${cx}" y1="20" y2="96"/>
+  <path class="c-current-mark" d="M${cx} 52 l9 10 l-9 10 l-9 -10 z"/>
+  <text class="c-current-label" x="${cx}" y="14" text-anchor="${anchor}">${escapeHtml(labels.thisPr)} ${escapeHtml(formatDuration(current))}</text>
+</svg>`;
+}
+function historyChart({ points, baselineMedian, language }) {
+    const shown = points.slice(-MAX_HISTORY_BARS);
+    const values = shown.map((p) => p.totalSec ?? 0);
+    const scale = niceScale([...values, baselineMedian ?? 0], { zero: true });
+    const width = 640;
+    const top = 24;
+    const bottom = 150;
+    const left = 52;
+    const right = width - 12;
+    const slot = (right - left) / shown.length;
+    const barWidth = Math.min(48, slot * 0.62);
+    const y = (v) => project(v, scale, bottom, top);
+    const labelEvery = Math.ceil(shown.length / 8);
+    const grid = scale.ticks
+        .map((t) => `<line class="c-grid" x1="${left}" x2="${right}" y1="${y(t).toFixed(1)}" y2="${y(t).toFixed(1)}"/>` +
+        `<text class="c-axis" x="${left - 8}" y="${(y(t) + 4).toFixed(1)}" text-anchor="end">${escapeHtml(formatAxisDuration(t))}</text>`)
+        .join("");
+    const bars = shown
+        .map((p, i) => {
+        const cx = left + slot * i + slot / 2;
+        const value = p.totalSec;
+        const h = value === null ? 0 : bottom - y(value);
+        const cls = p.isCurrent ? "c-bar c-bar-current" : "c-bar";
+        const showLabel = p.isCurrent || shown.length <= 8;
+        const valueLabel = value !== null && showLabel
+            ? `<text class="c-bar-label${p.isCurrent ? " is-current" : ""}" x="${cx.toFixed(1)}" y="${(bottom - h - 6).toFixed(1)}" text-anchor="middle">${escapeHtml(formatDuration(value))}</text>`
+            : "";
+        const dateLabel = i % labelEvery === 0 || p.isCurrent
+            ? `<text class="c-axis" x="${cx.toFixed(1)}" y="${bottom + 18}" text-anchor="middle">${escapeHtml(formatShortDateTime(p.date, language))}</text>`
+            : "";
+        return `<g><title>${escapeHtml(formatShortDateTime(p.date, language))} · ${escapeHtml(formatDuration(value))}</title><rect class="${cls}" x="${(cx - barWidth / 2).toFixed(1)}" y="${(bottom - h).toFixed(1)}" width="${barWidth.toFixed(1)}" height="${Math.max(h, 0).toFixed(1)}" rx="4"/>${valueLabel}${dateLabel}</g>`;
+    })
+        .join("");
+    const medianLine = baselineMedian === null
+        ? ""
+        : `<line class="c-median" x1="${left}" x2="${right}" y1="${y(baselineMedian).toFixed(1)}" y2="${y(baselineMedian).toFixed(1)}"/>`;
+    return `<svg class="chart" viewBox="0 0 ${width} 176" role="img">${grid}${bars}${medianLine}</svg>`;
+}
+// 「所要時間」と「総実行時間」の違いを示す図。並列 job 2 本を例にする。
+function durationDiagram(labels) {
+    return `<svg class="diagram" viewBox="0 0 240 112" aria-hidden="true">
+  <rect class="d-job-a" x="8" y="8" width="120" height="14" rx="3"/>
+  <rect class="d-job-b" x="48" y="28" width="140" height="14" rx="3"/>
+  <path class="d-bracket" d="M8 52 v6 h180 v-6"/>
+  <text class="d-label" x="98" y="72" text-anchor="middle">${escapeHtml(labels.wallClock)}</text>
+  <rect class="d-job-a" x="8" y="82" width="104" height="14" rx="3"/>
+  <rect class="d-job-b" x="112" y="82" width="120" height="14" rx="3"/>
+  <text class="d-label" x="120" y="110" text-anchor="middle">${escapeHtml(labels.runnerTime)}</text>
+</svg>`;
+}
+
+;// CONCATENATED MODULE: ./src/pr-report/i18n.ts
+const en = {
+    htmlLang: "en",
+    title: "CI duration report",
+    verdictHeadline: {
+        faster: (pct, branch) => `${pct} faster than ${branch}`,
+        slower: (pct, branch) => `${pct} slower than ${branch}`,
+        same: (_pct, branch) => `About the same as ${branch}`,
+        new: (_pct, branch) => `No ${branch} runs to compare yet`,
+        missing: () => "Not measured",
+        pending: () => "Still running",
+    },
+    verdictShort: {
+        faster: "Faster",
+        slower: "Slower",
+        same: "Same",
+        new: "New",
+        missing: "Not run",
+        pending: "Running",
+    },
+    durationLabel: "Duration",
+    durationHelp: "Wall-clock time from the first job starting to the last job finishing. This is how long you wait.",
+    runnerTimeLabel: "Total job time",
+    runnerTimeHelp: "Sum of every job's duration. Jobs that run in parallel are added up, so this tracks runner usage (cost).",
+    diagramWallClock: "Duration",
+    diagramRunnerTime: "Total job time",
+    baselineLine: (branch, count) => `${branch} median of ${count} recent runs`,
+    noBaseline: (branch) => `No successful ${branch} runs recorded yet`,
+    distributionTitle: "Where this PR lands",
+    distributionSlower: (n, count, branch) => `Slower than ${n} of the last ${count} ${branch} runs`,
+    distributionFaster: (n, count, branch) => `Faster than ${n} of the last ${count} ${branch} runs`,
+    distributionEmpty: (branch) => `The distribution appears once ${branch} has recorded runs.`,
+    thisPr: "This PR",
+    median: "median",
+    jobsTitle: "Jobs",
+    jobsHint: "Open a job to compare its steps.",
+    colJob: "Job",
+    colThisPr: "This PR",
+    colBaseline: (branch) => `${branch} median`,
+    colChange: "Change",
+    noSteps: "No step data recorded for this job.",
+    historyTitle: "Runs on this PR",
+    historyFirst: "This is the first recorded run on this PR. Later pushes will show up here.",
+    historyLegend: (branch) => `Dashed line: ${branch} median`,
+    footerSame: "Differences under 3s or 5% count as “Same”.",
+    footerBaseline: (branch, count) => `Baseline: median of up to ${count} recent ${branch} runs that finished without failures.`,
+    footerDashboard: "Open the full dashboard",
+    footerGenerated: (time) => `Generated by ghtrack at ${time}`,
+    run: "run",
+    attempt: (n) => `attempt ${n}`,
+};
+const ja = {
+    htmlLang: "ja",
+    title: "CI 所要時間レポート",
+    verdictHeadline: {
+        faster: (pct, branch) => `${branch} より ${pct} 速い`,
+        slower: (pct, branch) => `${branch} より ${pct} 遅い`,
+        same: (_pct, branch) => `${branch} とほぼ同じ`,
+        new: (_pct, branch) => `比較できる ${branch} の記録がまだありません`,
+        missing: () => "計測なし",
+        pending: () => "実行中",
+    },
+    verdictShort: {
+        faster: "速い",
+        slower: "遅い",
+        same: "変化なし",
+        new: "新規",
+        missing: "未実行",
+        pending: "実行中",
+    },
+    durationLabel: "所要時間",
+    durationHelp: "最初の job が始まってから最後の job が終わるまでの時間。PR の作者が待つ時間です。",
+    runnerTimeLabel: "総実行時間",
+    runnerTimeHelp: "全 job の実行時間の合計。並列に走る job も足し合わせるので、runner の使用量 (コスト) の目安になります。",
+    diagramWallClock: "所要時間",
+    diagramRunnerTime: "総実行時間",
+    baselineLine: (branch, count) => `${branch} の直近 ${count} run の中央値`,
+    noBaseline: (branch) => `${branch} の成功 run がまだ記録されていません`,
+    distributionTitle: "この PR の位置",
+    distributionSlower: (n, count, branch) => `${branch} の直近 ${count} run のうち ${n} run より遅い`,
+    distributionFaster: (n, count, branch) => `${branch} の直近 ${count} run のうち ${n} run より速い`,
+    distributionEmpty: (branch) => `${branch} の run が記録されると分布が表示されます。`,
+    thisPr: "この PR",
+    median: "中央値",
+    jobsTitle: "Job ごとの比較",
+    jobsHint: "Job を開くと step ごとに比べられます。",
+    colJob: "Job",
+    colThisPr: "この PR",
+    colBaseline: (branch) => `${branch} 中央値`,
+    colChange: "差",
+    noSteps: "この job の step は記録されていません。",
+    historyTitle: "この PR の run 推移",
+    historyFirst: "この PR で最初の計測です。push するたびにここへ追加されます。",
+    historyLegend: (branch) => `破線: ${branch} の中央値`,
+    footerSame: "差が 3 秒未満または 5% 未満なら「変化なし」としています。",
+    footerBaseline: (branch, count) => `基準: 失敗なく終わった ${branch} の直近 ${count} run までの中央値。`,
+    footerDashboard: "ダッシュボードで全体を見る",
+    footerGenerated: (time) => `ghtrack が ${time} に生成`,
+    run: "run",
+    attempt: (n) => `${n} 回目`,
+};
+function messagesFor(language) {
+    return language === "ja" ? ja : en;
+}
+
+;// CONCATENATED MODULE: ./src/pr-report/styles.ts
+// PR の Artifacts タブに馴染むよう、GitHub の配色に寄せた自己完結 CSS。
+// 外部フォント・画像・スクリプトに依存しないので、配信元が変わっても崩れない。
+const STYLES = `
+:root {
+  color-scheme: light dark;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", "Hiragino Sans", "Noto Sans JP", Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --bg: #f6f8fa;
+  --card: #ffffff;
+  --subtle: #f6f8fa;
+  --border: #d1d9e0;
+  --divider: #d1d9e0b3;
+  --fg: #1f2328;
+  --muted: #59636e;
+  --accent: #0969da;
+  --accent-bg: #ddf4ff;
+  --good: #1a7f37;
+  --good-bg: #dafbe1;
+  --bad: #cf222e;
+  --bad-bg: #ffebe9;
+  --warn: #9a6700;
+  --warn-bg: #fff8c5;
+  --neutral: #59636e;
+  --neutral-bg: #818b981f;
+  --bar-base: #c8d1da;
+  --dot: #8c959f;
+  --shadow: 0 1px 2px rgba(31, 35, 40, 0.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #010409;
+    --card: #0d1117;
+    --subtle: #151b23;
+    --border: #3d444d;
+    --divider: #3d444db3;
+    --fg: #f0f6fc;
+    --muted: #9198a1;
+    --accent: #4493f8;
+    --accent-bg: #388bfd26;
+    --good: #3fb950;
+    --good-bg: #2ea04326;
+    --bad: #f85149;
+    --bad-bg: #f8514926;
+    --warn: #d29922;
+    --warn-bg: #bb800926;
+    --neutral: #9198a1;
+    --neutral-bg: #656c7633;
+    --bar-base: #3d444d;
+    --dot: #656c76;
+    --shadow: none;
+  }
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body {
+  margin: 0;
+  padding: 24px 16px 40px;
+  color: var(--fg);
+  font: 14px/1.5 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+.page { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+}
+.card-body { padding: 20px 24px; }
+h1, h2 { margin: 0; line-height: 1.25; }
+h2 { font-size: 15px; font-weight: 600; }
+.mono { font-family: var(--font-mono); font-size: 12.5px; }
+.muted { color: var(--muted); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* header */
+.hero { overflow: hidden; }
+.hero-top { display: flex; align-items: center; gap: 10px; padding: 16px 24px; border-bottom: 1px solid var(--divider); }
+.brand { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13px; color: var(--muted); }
+.brand svg { width: 16px; height: 16px; }
+.meta { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px 14px; justify-content: flex-end; color: var(--muted); font-size: 12.5px; }
+.meta-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.hero-main { display: flex; align-items: center; gap: 20px; padding: 22px 24px 24px; flex-wrap: wrap; }
+.hero-title { flex: 1 1 320px; }
+.hero-title .eyebrow { font-size: 12.5px; color: var(--muted); margin-bottom: 4px; }
+.hero-title h1 { font-size: 24px; font-weight: 650; letter-spacing: -0.01em; }
+.hero-title .track { font-family: var(--font-mono); font-size: 13px; color: var(--muted); margin-top: 6px; }
+.hero.v-faster { border-top: 4px solid var(--good); }
+.hero.v-slower { border-top: 4px solid var(--bad); }
+.hero.v-same, .hero.v-new, .hero.v-missing { border-top: 4px solid var(--neutral); }
+.hero.v-pending { border-top: 4px solid var(--warn); }
+
+/* verdict pill */
+.pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; white-space: nowrap;
+}
+.pill.lg { font-size: 14px; padding: 6px 14px; }
+.pill svg { width: 14px; height: 14px; }
+.v-faster .pill, .pill.v-faster { color: var(--good); background: var(--good-bg); }
+.v-slower .pill, .pill.v-slower { color: var(--bad); background: var(--bad-bg); }
+.pill.v-same, .pill.v-missing { color: var(--neutral); background: var(--neutral-bg); }
+.pill.v-new { color: var(--accent); background: var(--accent-bg); }
+.pill.v-pending { color: var(--warn); background: var(--warn-bg); }
+
+/* KPI */
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+.kpi { padding: 18px 22px 20px; position: relative; }
+.kpi-label { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.kpi-value { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-top: 6px; }
+.kpi-number { font-size: 34px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.1; }
+.kpi-sub { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
+.kpi-sub strong { color: var(--fg); font-weight: 600; }
+
+/* help tooltip (CSS only) */
+.help { position: relative; display: inline-flex; }
+.help-icon {
+  width: 16px; height: 16px; border-radius: 50%;
+  border: 1px solid var(--border); color: var(--muted);
+  font-size: 11px; font-weight: 700; line-height: 14px; text-align: center;
+  cursor: help; background: var(--card);
+}
+.help-tip {
+  visibility: hidden; opacity: 0;
+  position: absolute; z-index: 10; top: 24px; left: -8px; width: 280px;
+  padding: 12px 14px; border-radius: 10px;
+  background: var(--card); border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgba(1, 4, 9, 0.18);
+  color: var(--fg); font-size: 12.5px; font-weight: 400; line-height: 1.55;
+}
+.help:hover .help-tip, .help:focus-within .help-tip { visibility: visible; opacity: 1; }
+.diagram { display: block; width: 100%; height: auto; margin-top: 10px; }
+.d-job-a { fill: var(--accent); opacity: .85; }
+.d-job-b { fill: var(--good); opacity: .85; }
+.d-bracket { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+.d-label { fill: var(--muted); font-size: 11px; }
+
+/* section */
+.section-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; padding: 16px 24px 0; }
+.section-head .muted { font-size: 12.5px; }
+.section-body { padding: 8px 24px 20px; }
+.chart { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { font-family: var(--font-sans); }
+.c-grid { stroke: var(--divider); stroke-width: 1; }
+.c-axisline { stroke: var(--border); stroke-width: 1; }
+.c-axis { fill: var(--muted); font-size: 11px; }
+.c-dot { fill: var(--dot); opacity: .75; }
+.c-median { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 4 4; }
+.c-median-label { fill: var(--muted); font-size: 11.5px; }
+.c-current { stroke: var(--accent); stroke-width: 2; }
+.c-current-mark { fill: var(--accent); stroke: var(--card); stroke-width: 2; }
+.c-current-label { fill: var(--accent); font-size: 12px; font-weight: 600; }
+.c-bar { fill: var(--bar-base); }
+.c-bar-current { fill: var(--accent); }
+.c-bar-label { fill: var(--muted); font-size: 11px; }
+.c-bar-label.is-current { fill: var(--accent); font-weight: 600; }
+.rank { margin-top: 4px; font-size: 13px; }
+.rank strong { font-weight: 600; }
+
+/* jobs */
+.jobs { margin: 8px 0 0; border-top: 1px solid var(--divider); }
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 2.2fr) 0.9fr 0.9fr 1.3fr minmax(90px, 1.4fr);
+  align-items: center; gap: 12px;
+  padding: 10px 24px;
+}
+.row-head { font-size: 12px; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--divider); padding-top: 8px; padding-bottom: 8px; }
+.num { text-align: right; white-space: nowrap; }
+.job { border-bottom: 1px solid var(--divider); }
+.job:last-child { border-bottom: 0; }
+.job > summary { list-style: none; cursor: pointer; }
+.job > summary::-webkit-details-marker { display: none; }
+.job > summary:hover { background: var(--subtle); }
+.job[open] > summary { background: var(--subtle); }
+.job-name { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 500; }
+.job-name span.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chev { flex: none; display: block; width: 12px; height: 12px; color: var(--muted); }
+.job[open] .chev { transform: rotate(90deg); }
+.status-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--neutral); }
+.status-dot.s-success { background: var(--good); }
+.status-dot.s-failure, .status-dot.s-timed_out, .status-dot.s-cancelled { background: var(--bad); }
+.status-dot.s-pending { background: var(--warn); }
+.change { display: flex; justify-content: flex-end; }
+.bars { display: grid; gap: 3px; }
+.bar { height: 6px; border-radius: 3px; background: var(--bar-base); min-width: 2px; }
+.bar.cur { background: var(--accent); }
+.steps { padding: 4px 0 10px; background: var(--subtle); }
+.steps .row { padding-top: 5px; padding-bottom: 5px; font-size: 13px; }
+.steps .job-name { font-weight: 400; padding-left: 28px; color: var(--muted); }
+.steps .empty { padding: 8px 24px 8px 52px; font-size: 12.5px; }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); padding: 10px 24px 14px; border-top: 1px solid var(--divider); }
+.legend i { display: inline-block; width: 14px; height: 6px; border-radius: 3px; margin-right: 6px; vertical-align: middle; background: var(--bar-base); }
+.legend i.cur { background: var(--accent); }
+.legend i.dash { height: 0; border-top: 2px dashed var(--muted); background: none; border-radius: 0; }
+
+/* footer */
+.footer { padding: 4px 8px; font-size: 12px; color: var(--muted); display: grid; gap: 4px; }
+.footer a { font-weight: 500; }
+
+@media (max-width: 640px) {
+  body { padding: 12px 8px 32px; }
+  .row { grid-template-columns: minmax(0, 1fr) auto auto; padding-left: 14px; padding-right: 14px; }
+  .job-name span.name { white-space: normal; overflow-wrap: anywhere; }
+  .steps .job-name { padding-left: 20px; }
+  .card-body, .section-head, .section-body, .hero-top, .hero-main, .legend { padding-left: 16px; padding-right: 16px; }
+  .chart text { font-size: 15px; }
+  .row > .hide-sm { display: none; }
+  .hero-top { flex-wrap: wrap; }
+  .meta { margin-left: 0; justify-content: flex-start; }
+  .kpi-number { font-size: 28px; }
+}
+`;
+
+;// CONCATENATED MODULE: ./src/pr-report/render.ts
+// ReportModel を自己完結 HTML 1 枚にする。<script> も外部リソースも使わない。
+
+
+
+
+const REPORT_SCHEMA_VERSION = 1;
+const ICONS = {
+    clock: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.5V8l2.4 1.6" stroke-linecap="round"/></svg>`,
+    faster: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5"/></svg>`,
+    slower: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>`,
+    same: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3.5 6.5h9M3.5 9.5h9"/></svg>`,
+    chevron: `<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>`,
+};
+function renderReportHtml(model) {
+    const t = messagesFor(model.meta.language);
+    return `<!doctype html>
+<html lang="${t.htmlLang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="ghtrack">
+<meta name="ghtrack-report-schema" content="${REPORT_SCHEMA_VERSION}">
+<title>${escapeHtml(`${t.title} · ${model.meta.trackName}`)}</title>
+<style>${STYLES}</style>
+</head>
+<body>
+<main class="page">
+${renderHero(model, t)}
+${renderKpis(model, t)}
+${renderDistribution(model, t)}
+${renderJobs(model, t)}
+${renderHistory(model, t)}
+${renderFooter(model, t)}
+</main>
+</body>
+</html>
+`;
+}
+function verdictIcon(verdict) {
+    if (verdict === "faster")
+        return ICONS.faster;
+    if (verdict === "slower")
+        return ICONS.slower;
+    if (verdict === "same")
+        return ICONS.same;
+    return "";
+}
+function pill(c, t, text, large = false) {
+    return `<span class="pill${large ? " lg" : ""} v-${c.verdict}">${verdictIcon(c.verdict)}${escapeHtml(text)}</span>`;
+}
+function headline(c, t, branch) {
+    const pct = formatPercent(c.delta?.percent ?? null).replace(/^[+−±]/, "");
+    const fallback = formatDuration(Math.abs(c.delta?.absolute ?? 0));
+    return t.verdictHeadline[c.verdict](pct === "" ? fallback : pct, branch);
+}
+function renderHero(model, t) {
+    const { meta } = model;
+    const base = `${meta.serverUrl}/${meta.owner}/${meta.repo}`;
+    const runUrl = `${base}/actions/runs/${meta.runId}/attempts/${meta.runAttempt}`;
+    const meta1 = [
+        `<a class="meta-item" href="${escapeHtml(`${base}/pull/${meta.prNumber}`)}">#${meta.prNumber}</a>`,
+        `<a class="meta-item mono" href="${escapeHtml(`${base}/commit/${meta.headSha}`)}">${escapeHtml(meta.headSha.slice(0, 7))}</a>`,
+        `<a class="meta-item" href="${escapeHtml(runUrl)}">${t.run} ${meta.runId}${meta.runAttempt > 1 ? ` · ${escapeHtml(t.attempt(meta.runAttempt))}` : ""}</a>`,
+    ].join("");
+    return `<header class="card hero v-${model.total.verdict}">
+  <div class="hero-top">
+    <span class="brand">${ICONS.clock}ghtrack</span>
+    <nav class="meta">${meta1}</nav>
+  </div>
+  <div class="hero-main">
+    <div class="hero-title">
+      <div class="eyebrow">${escapeHtml(t.title)}</div>
+      <h1>${escapeHtml(headline(model.total, t, meta.baselineBranch))}</h1>
+      <div class="track">${escapeHtml(meta.workflow)} · ${escapeHtml(meta.trackName)}</div>
+    </div>
+    ${model.total.delta ? pill(model.total, t, formatDelta(model.total.delta), true) : ""}
+  </div>
+</header>`;
+}
+function renderKpis(model, t) {
+    const diagram = durationDiagram({ wallClock: t.diagramWallClock, runnerTime: t.diagramRunnerTime });
+    return `<section class="kpis">
+  ${kpiCard(model.total, t.durationLabel, t.durationHelp, diagram, model, t)}
+  ${kpiCard(model.runnerTime, t.runnerTimeLabel, t.runnerTimeHelp, diagram, model, t)}
+</section>`;
+}
+function kpiCard(c, label, help, diagram, model, t) {
+    const branch = model.meta.baselineBranch;
+    const sub = c.baselineMedian === null
+        ? escapeHtml(t.noBaseline(branch))
+        : `<strong>${escapeHtml(formatDuration(c.baselineMedian))}</strong> · ${escapeHtml(t.baselineLine(branch, c.baselineCount))}`;
+    return `<div class="card kpi">
+    <div class="kpi-label">${escapeHtml(label)}
+      <span class="help" tabindex="0"><span class="help-icon">?</span><span class="help-tip" role="tooltip">${escapeHtml(help)}${diagram}</span></span>
+    </div>
+    <div class="kpi-value">
+      <span class="kpi-number">${escapeHtml(formatDuration(c.current))}</span>
+      ${c.delta ? pill(c, t, formatDelta(c.delta)) : pill(c, t, t.verdictShort[c.verdict])}
+    </div>
+    <div class="kpi-sub">${sub}</div>
+  </div>`;
+}
+function renderDistribution(model, t) {
+    const branch = model.meta.baselineBranch;
+    const { current, baselineMedian } = model.total;
+    if (current === null || baselineMedian === null || model.baselineTotals.length === 0) {
+        return `<section class="card"><div class="section-head"><h2>${escapeHtml(t.distributionTitle)}</h2></div>
+  <div class="section-body muted">${escapeHtml(t.distributionEmpty(branch))}</div></section>`;
+    }
+    const count = model.baselineTotals.length;
+    const slowerThan = model.baselineTotals.filter((v) => v < current).length;
+    const fasterThan = model.baselineTotals.filter((v) => v > current).length;
+    const rank = fasterThan > slowerThan
+        ? t.distributionFaster(fasterThan, count, branch)
+        : t.distributionSlower(slowerThan, count, branch);
+    const chart = distributionChart({
+        baseline: model.baselineTotals,
+        median: baselineMedian,
+        current,
+        labels: { thisPr: t.thisPr, median: t.median },
+    });
+    return `<section class="card">
+  <div class="section-head"><h2>${escapeHtml(t.distributionTitle)}</h2>
+    <span class="rank muted">${escapeHtml(rank)}</span></div>
+  <div class="section-body">${chart}</div>
+</section>`;
+}
+function renderJobs(model, t) {
+    if (model.jobs.length === 0)
+        return "";
+    const branch = model.meta.baselineBranch;
+    const scaleMax = maxOf(model.jobs);
+    const head = `<div class="row row-head"><span>${escapeHtml(t.colJob)}</span><span class="num">${escapeHtml(t.colThisPr)}</span><span class="num hide-sm">${escapeHtml(t.colBaseline(branch))}</span><span class="num">${escapeHtml(t.colChange)}</span><span class="hide-sm"></span></div>`;
+    return `<section class="card">
+  <div class="section-head"><h2>${escapeHtml(t.jobsTitle)}</h2><span class="muted">${escapeHtml(t.jobsHint)}</span></div>
+  <div class="jobs">${head}${model.jobs.map((job) => jobBlock(job, scaleMax, t)).join("")}</div>
+  <div class="legend"><span><i class="cur"></i>${escapeHtml(t.colThisPr)}</span><span><i></i>${escapeHtml(t.colBaseline(branch))}</span></div>
+</section>`;
+}
+function jobBlock(job, scaleMax, t) {
+    const status = job.verdict === "pending" ? "pending" : (job.conclusion ?? "none");
+    const name = `<span class="job-name">${ICONS.chevron}<span class="status-dot s-${escapeHtml(status)}"></span><span class="name" title="${escapeHtml(job.name)}">${escapeHtml(job.name)}</span></span>`;
+    const stepMax = maxOf(job.steps);
+    const steps = job.steps.length === 0
+        ? `<div class="empty muted">${escapeHtml(t.noSteps)}</div>`
+        : job.steps.map((s) => stepRow(s, stepMax, t)).join("");
+    return `<details class="job"><summary class="row v-${job.verdict}">${name}${cells(job, scaleMax, t)}</summary><div class="steps">${steps}</div></details>`;
+}
+function stepRow(step, scaleMax, t) {
+    return `<div class="row v-${step.verdict}"><span class="job-name"><span class="name" title="${escapeHtml(step.name)}">${escapeHtml(step.name)}</span></span>${cells(step, scaleMax, t)}</div>`;
+}
+function cells(c, scaleMax, t) {
+    const change = c.delta ? pill(c, t, formatDelta(c.delta)) : pill(c, t, t.verdictShort[c.verdict]);
+    return `<span class="num">${escapeHtml(formatDuration(c.current))}</span><span class="num muted hide-sm">${escapeHtml(formatDuration(c.baselineMedian))}</span><span class="change">${change}</span>${bars(c, scaleMax)}`;
+}
+function bars(c, scaleMax) {
+    const width = (v) => (v === null || scaleMax <= 0 ? 0 : Math.min(100, (v / scaleMax) * 100));
+    return `<span class="bars hide-sm" aria-hidden="true"><span class="bar cur" style="width:${width(c.current).toFixed(1)}%"></span><span class="bar" style="width:${width(c.baselineMedian).toFixed(1)}%"></span></span>`;
+}
+function maxOf(rows) {
+    return Math.max(0, ...rows.flatMap((r) => [r.current ?? 0, r.baselineMedian ?? 0]));
+}
+function renderHistory(model, t) {
+    const body = model.history.length < 2
+        ? `<div class="section-body muted">${escapeHtml(t.historyFirst)}</div>`
+        : `<div class="section-body">${historyChart({ points: model.history, baselineMedian: model.total.baselineMedian, language: model.meta.language })}</div>
+  ${model.total.baselineMedian === null ? "" : `<div class="legend"><span><i class="cur"></i>${escapeHtml(t.thisPr)}</span><span><i class="dash"></i>${escapeHtml(t.historyLegend(model.meta.baselineBranch))}</span></div>`}`;
+    return `<section class="card"><div class="section-head"><h2>${escapeHtml(t.historyTitle)}</h2></div>${body}</section>`;
+}
+function renderFooter(model, t) {
+    const { meta } = model;
+    const dashboard = meta.dashboardUrl
+        ? `<div><a href="${escapeHtml(meta.dashboardUrl)}">${escapeHtml(t.footerDashboard)} →</a></div>`
+        : "";
+    return `<footer class="footer">
+  ${dashboard}
+  <div>${escapeHtml(t.footerBaseline(meta.baselineBranch, meta.baselineLimit))} ${escapeHtml(t.footerSame)}</div>
+  <div>${escapeHtml(t.footerGenerated(formatDateTime(meta.generatedAt, meta.language)))}</div>
+</footer>`;
+}
+
+;// CONCATENATED MODULE: ./src/pr-report/index.ts
+// pull_request の run で、所要時間レポートを PR の Artifacts タブへ公開する。
+// レポートは付加機能なので、ここで起きた失敗は warning に留めて job を落とさない。
+
+
+
+
+const BASELINE_RUN_LIMIT = 20;
+const ARTIFACT_TYPE_HTML = "embedded_html";
+async function publishPrReport(args) {
+    const pr = pullRequestOf(args.context);
+    if (pr === null) {
+        info("PR report: skipped (not a pull_request run).");
+        return;
+    }
+    try {
+        const html = await buildHtml(args, pr);
+        const name = artifactName(args.inputs.trackName);
+        await args.octokit.request("PUT /repos/{owner}/{repo}/pulls/{pull_number}/artifacts/{name}", {
+            owner: args.owner,
+            repo: args.repo,
+            pull_number: pr.number,
+            name,
+            type: ARTIFACT_TYPE_HTML,
+            commit_oid: pr.head.sha,
+            body: html,
+        });
+        info(`PR report: published "${name}" to PR #${pr.number}.`);
+    }
+    catch (err) {
+        warning(`PR report was not published: ${describeError(err)}`);
+    }
+}
+async function buildHtml(args, pr) {
+    const baselineBranch = args.inputs.baselineBranch ?? defaultBranchOf(args.context) ?? "main";
+    const history = await loadHistory({
+        octokit: args.octokit,
+        owner: args.owner,
+        repo: args.repo,
+        ghPagesBranch: args.inputs.ghPagesBranch,
+        trackName: args.inputs.trackName,
+        current: args.entry,
+        baselineBranch,
+        prBranch: pr.head.ref,
+        baselineLimit: BASELINE_RUN_LIMIT,
+    });
+    const meta = {
+        serverUrl: args.context.serverUrl,
+        owner: args.owner,
+        repo: args.repo,
+        prNumber: pr.number,
+        headSha: pr.head.sha,
+        trackName: args.inputs.trackName,
+        workflow: args.entry.workflow,
+        runId: args.entry.run_id,
+        runAttempt: args.entry.run_attempt,
+        baselineBranch,
+        baselineLimit: BASELINE_RUN_LIMIT,
+        dashboardUrl: args.inputs.dashboardUrl ?? (await pagesUrlOf(args)),
+        generatedAt: Date.now(),
+        language: args.inputs.reportLanguage,
+    };
+    return renderReportHtml(buildReportModel({ current: args.entry, baseline: history.baseline, prRuns: history.prRuns, meta }));
+}
+// 同じ名前で PUT すると上書きされる。push のたびに最新の head commit の内容へ置き換わる。
+function artifactName(trackName) {
+    return `ghtrack-${trackName}`;
+}
+function pullRequestOf(context) {
+    if (context.eventName !== "pull_request" && context.eventName !== "pull_request_target") {
+        return null;
+    }
+    const pr = context.payload.pull_request;
+    if (typeof pr?.number !== "number" ||
+        typeof pr.head?.sha !== "string" ||
+        typeof pr.head?.ref !== "string") {
+        return null;
+    }
+    return { number: pr.number, head: { sha: pr.head.sha, ref: pr.head.ref } };
+}
+function defaultBranchOf(context) {
+    const branch = context.payload.repository
+        ?.default_branch;
+    return typeof branch === "string" && branch !== "" ? branch : null;
+}
+// Pages の URL が取れれば「ダッシュボードへ」リンクを出す。権限不足などで取れなければ出さない。
+async function pagesUrlOf(args) {
+    try {
+        const res = await args.octokit.rest.repos.getPages({ owner: args.owner, repo: args.repo });
+        return typeof res.data.html_url === "string" ? res.data.html_url : null;
+    }
+    catch {
+        return null;
+    }
+}
+function describeError(err) {
+    const status = err && typeof err === "object" && "status" in err && typeof err.status === "number"
+        ? err.status
+        : null;
+    const message = err instanceof Error ? err.message : String(err);
+    if (status === 403) {
+        return `${message} (grant \`pull-requests: write\` to the job that runs ghtrack)`;
+    }
+    if (status === 404) {
+        return `${message} (pull request artifacts may not be available for this repository yet)`;
+    }
+    return message;
+}
+
+// EXTERNAL MODULE: external "node:crypto"
+var external_node_crypto_ = __nccwpck_require__(7598);
+;// CONCATENATED MODULE: external "node:fs/promises"
+const promises_namespaceObject = require("node:fs/promises");
+;// CONCATENATED MODULE: external "node:path"
+const external_node_path_namespaceObject = require("node:path");
 ;// CONCATENATED MODULE: ./src/storage.ts
 
 
@@ -37097,6 +38105,7 @@ function storage_sleep(ms) {
 
 
 
+
 async function run() {
     try {
         if (isForkPullRequest(github_context)) {
@@ -37114,6 +38123,9 @@ async function run() {
             context: github_context,
         });
         await writeEntryToGhPages({ octokit, owner, repo, inputs, entry });
+        if (inputs.prArtifact) {
+            await publishPrReport({ octokit, owner, repo, inputs, entry, context: github_context });
+        }
     }
     catch (err) {
         setFailed(err instanceof Error ? err.message : String(err));
@@ -37133,7 +38145,35 @@ function resolveInputs() {
         token: getInput("github-token", { required: true }),
         ghPagesBranch: getInput("gh-pages-branch") || "gh-pages",
         trackName,
+        prArtifact: getBooleanInput("pr-artifact"),
+        baselineBranch: optionalInput("pr-artifact-baseline-branch"),
+        reportLanguage: resolveReportLanguage(),
+        dashboardUrl: resolveDashboardUrl(),
     };
+}
+function optionalInput(name) {
+    const value = getInput(name).trim();
+    return value === "" ? null : value;
+}
+function resolveReportLanguage() {
+    const value = optionalInput("pr-artifact-language") ?? "en";
+    if (value !== "en" && value !== "ja") {
+        // レポート用の設定ミスで run の記録まで止めないよう、既定値に戻して続行する。
+        warning(`Invalid pr-artifact-language: "${value}". Falling back to "en".`);
+        return "en";
+    }
+    return value;
+}
+function resolveDashboardUrl() {
+    const value = optionalInput("dashboard-url");
+    if (value === null)
+        return null;
+    const url = URL.canParse(value) ? new URL(value) : null;
+    if (url === null || (url.protocol !== "https:" && url.protocol !== "http:")) {
+        warning(`Invalid dashboard-url: "${value}". It must be an http(s) URL; the link is omitted.`);
+        return null;
+    }
+    return url.toString();
 }
 function isForkPullRequest(context) {
     if (context.eventName !== "pull_request" &&

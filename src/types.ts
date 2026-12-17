@@ -37,6 +37,12 @@ export interface Inputs {
   token: string;
   ghPagesBranch: string;
   trackName: string;
+  prArtifact: boolean;
+  // null = リポジトリの default branch を使う
+  baselineBranch: string | null;
+  reportLanguage: "en" | "ja";
+  // null = GitHub Pages の URL を API から引く
+  dashboardUrl: string | null;
 }
 
 export interface ManifestWorkflow {
