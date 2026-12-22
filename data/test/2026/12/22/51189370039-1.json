@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "commit": "597c3f68b1e804f34e67035554fc59b7d6bc0078",
+  "branch": "dependabot/github_actions/release-drafter/release-drafter-8.0.0",
+  "event": "pull_request",
+  "date": 1797979420883,
+  "workflow": "test",
+  "workflow_file": "test.yml",
+  "run_id": 51189370039,
+  "run_attempt": 1,
+  "total_duration_sec": 22,
+  "jobs": [
+    {
+      "name": "build",
+      "duration_sec": 22,
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "duration_sec": 1,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "duration_sec": 1,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/setup-node@v7",
+          "number": 3,
+          "duration_sec": 4,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run pnpm/action-setup@v6",
+          "number": 4,
+          "duration_sec": 3,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run pnpm install --frozen-lockfile",
+          "number": 5,
+          "duration_sec": 1,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run pnpm typecheck",
+          "number": 6,
+          "duration_sec": 2,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run pnpm test",
+          "number": 7,
+          "duration_sec": 1,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Verify dist/ is up to date",
+          "number": 8,
+          "duration_sec": 6,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run pnpm/action-setup@v6",
+          "number": 14,
+          "duration_sec": 0,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/setup-node@v7",
+          "number": 15,
+          "duration_sec": 0,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 16,
+          "duration_sec": 0,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Complete job",
+          "number": 17,
+          "duration_sec": 0,
+          "status": "completed",
+          "conclusion": "success"
+        }
+      ]
+    },
+    {
+      "name": "track",
+      "duration_sec": null,
+      "status": "in_progress",
+      "conclusion": null,
+      "steps": [
+        {
+          "name": "Set up job",
+          "number": 1,
+          "duration_sec": 0,
+          "status": "completed",
+          "conclusion": "success"
+        },
+        {
+          "name": "Run actions/checkout@v7",
+          "number": 2,
+          "duration_sec": null,
+          "status": "in_progress",
+          "conclusion": null
+        },
+        {
+          "name": "Run ghtrack against this run",
+          "number": 3,
+          "duration_sec": null,
+          "status": "pending",
+          "conclusion": null
+        },
+        {
+          "name": "Post Run actions/checkout@v7",
+          "number": 6,
+          "duration_sec": null,
+          "status": "pending",
+          "conclusion": null
+        }
+      ]
+    }
+  ]
+}
